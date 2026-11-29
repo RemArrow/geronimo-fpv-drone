@@ -205,10 +205,31 @@ static Object AddMesh(Object actor, GUObject* mesh, Object parent, V3 loc = {}, 
     return c;
 }
 
+// The local player's character. The game's Menu button (Y on a Quest's left controller) possesses a menu
+// character (BP_SpectatorCharacter, BP_PlayerController's MenuCharacter) and back again, the player character
+// staying where it was. While the menu character is possessed, GetPlayerPawn returns it, and the plugin took the
+// player's own character for another player's: it fitted a second set of goggles, without a screen and never
+// hidden when flipped down, on the player's own NVG actor, and from then on they hid the screen. So the player
+// character is remembered and kept while another pawn is possessed.
 static Object PlayerPawn() {
+    static GUObject* last = nullptr;
     Params p(Lib("GameplayStatics"), "GetPlayerPawn");
     p.SetObj("WorldContextObject", Object(API->WorldContext())).Set("PlayerIndex", (int32_t)0).Call();
-    return p.Return<GUObject*>();
+    Object pawn = p.Return<GUObject*>();
+    static GUClass* character = API->FindClass("BP_PlayerCharacter_C");
+    if (!character) character = API->FindClass("BP_PlayerCharacter_C");
+    if (!character || (pawn && pawn.IsA(character))) { if (pawn) last = pawn.ptr; return pawn; }
+    // Another pawn (the menu character), or none: the controller's PlayerCharacter, else the last one seen.
+    Params c(Lib("GameplayStatics"), "GetPlayerController");
+    c.SetObj("WorldContextObject", Object(API->WorldContext())).Set("PlayerIndex", (int32_t)0).Call();
+    Object pc = c.Return<GUObject*>();
+    if (pc && API->FindProperty(pc.Struct(), "PlayerCharacter")) {
+        Object own = pc.GetObj("PlayerCharacter");
+        if (own && API->IsValid(own.ptr)) { last = own.ptr; return own; }
+    }
+    if (last && API->IsValid(last)) return Object(last);
+    last = nullptr;
+    return pawn;
 }
 static Object PlayerController() {
     Params p(Lib("GameplayStatics"), "GetPlayerController");
@@ -295,9 +316,15 @@ static ConfigEntry<int> s_cfgResX, s_cfgResY;
 static ConfigEntry<std::string> s_cfgMode, s_cfgArming, s_cfgDevice, s_cfgPadThrottle, s_cfgRadioAxes, s_cfgRadioInvert, s_cfgRadioArm,
     s_cfgRatesRP, s_cfgRatesYaw;
 static ConfigEntry<bool> s_cfgVRSticks, s_cfgOsd, s_cfgCaptureHDR;
+static ConfigEntry<std::string> s_cfgPadAxes, s_cfgPadInvert, s_cfgPadTriggers;  // [Pad]: other gamepads, through winmm
+static ConfigEntry<bool> s_cfgKeyboard, s_cfgMouse;                           // [Keyboard]
+static ConfigEntry<float> s_cfgMouseSens, s_cfgKeyRate, s_cfgThrottleRate;
 static ConfigEntry<int> s_cfgGamepadMode, s_cfgCells;
 static ConfigEntry<std::string> s_cfgModel;
 static ConfigEntry<bool> s_cfgPayload;
+static ConfigEntry<std::string> s_cfgWarhead;  // RPG (0.8.0) or Bomb (the DJI model's)
+static ConfigEntry<float> s_cfgWarheadSize;
+static bool RpgWarhead() { return s_cfgWarhead.Value() != "Bomb"; }
 static ConfigEntry<int> s_cfgGrenades;
 static ConfigEntry<float> s_cfgDetonateSpeed, s_cfgArmDistance;
 static bool Kamikaze() { return s_cfgModel.Value() != "Sim"; }  // FPV Kamikaze Drone's flight model (kamikaze.h)
@@ -328,6 +355,12 @@ static V3 s_hinge{11.5, 0, 8.6};  // the G24's hinge, from the eye, camera axes
 static V3 s_camPos{6.9, 0, -1.2}, s_propPos[4], s_bombPos{-1.7, 0, -6.6};
 static double s_payloadBottom = -9.2;  // the payload's underside below the drone's centre, cm
 static double s_bottom = -3.5;    // the drone's underside below its centre
+// The RPG warhead (0.8.0): a PG-7-style shaped-charge round, generated here (RpgObj), strapped under the drone
+// nose forward, its fuse probe out in front where the FPV camera sees it.
+static GUObject* s_meshRpg = nullptr;
+static GUObject* s_matRpg[2] = {};  // olive body, dark metal (probe, boom, fins, ties)
+static V3 s_rpgPos{4.5, 0, -6.7};    // the warhead's axis under the drone, its mount point
+static double s_rpgRadius = 3.0;
 
 static bool Unpack(const char* name, std::vector<uint8_t>& out) {
     static Blob blob = Resource("DATA");
@@ -413,6 +446,119 @@ static std::string ShroudObj(double dist) {
     return s.str();
 }
 
+// The RPG warhead, in Unreal axes (X forward, cm, around its mount point): a surface of revolution from its
+// profile (fuse probe, ogive, body, boat-tail, tail boom), four small fins on the boom and two cable ties.
+// Front faces in Unreal's numeric order (GML keeps an OBJ's winding as it is): (b-a) x (c-a) points inward.
+static std::string RpgObj(double k) {
+    std::ostringstream s;
+    s.setf(std::ios::fixed);
+    s.precision(4);
+    int nv = 0;
+    s << "o rpg\nvt 0 0\n";
+    const int seg = 24;
+    // A closed surface of revolution, front to back; profile points with r == 0 are its poles.
+    auto lathe = [&](const std::vector<std::pair<double, double>>& prof, auto matOf) {
+        std::vector<int> ring(prof.size());
+        for (size_t i = 0; i < prof.size(); i++) {
+            ring[i] = nv + 1;
+            auto [x, r] = prof[i];
+            if (r <= 0) { s << "v " << x * k << " 0 0\n"; nv++; continue; }
+            for (int j = 0; j < seg; j++) {
+                double t = 2 * kPi * j / seg;
+                s << "v " << x * k << " " << r * k * std::cos(t) << " " << r * k * std::sin(t) << "\n";
+            }
+            nv += seg;
+        }
+        auto at = [&](size_t i, int j) { return prof[i].second <= 0 ? ring[i] : ring[i] + (j % seg); };
+        for (size_t i = 0; i + 1 < prof.size(); i++) {
+            s << "usemtl " << matOf((prof[i].first + prof[i + 1].first) / 2) << "\n";
+            for (int j = 0; j < seg; j++) {
+                int a = at(i, j), b = at(i, j + 1), c = at(i + 1, j + 1), d = at(i + 1, j);
+                if (prof[i].second > 0) s << "f " << a << "/1 " << b << "/1 " << c << "/1\n";
+                if (prof[i + 1].second > 0) s << "f " << a << "/1 " << c << "/1 " << d << "/1\n";
+            }
+        }
+    };
+    auto body = [](double x) { return x > 11 || x < -6.4 ? "RPG_Dark" : "RPG_Body"; };
+    lathe({{17.0, 0}, {17.0, 0.45}, {11.5, 0.45}, {11.5, 0.9}, {10.0, 1.3}, {7.0, 2.3}, {4.0, 2.9}, {2.0, 3.0}, {-3.0, 3.0},
+           {-3.5, 2.8}, {-6.5, 1.3}, {-6.5, 1.0}, {-12.5, 1.0}, {-12.5, 1.25}, {-13.5, 1.25}, {-13.5, 0}},
+          body);
+    for (double x : {1.0, -2.0})  // cable ties holding it on
+        lathe({{x + 0.3, 0}, {x + 0.3, 3.12}, {x - 0.3, 3.12}, {x - 0.3, 0}}, [](double) { return "RPG_Dark"; });
+    // Fins: thin boxes on the boom, each quad ordered for its outward normal.
+    for (int f = 0; f < 4; f++) {
+        double t = kPi / 4 + f * kPi / 2, c = std::cos(t), sn = std::sin(t);
+        V3 radial{0, c, sn}, side{0, -sn, c};
+        double x0 = -12.3, x1 = -9.6, r0 = 0.9, r1 = 2.5, h = 0.08;
+        V3 p[8];
+        for (int i = 0; i < 8; i++) {
+            double x = (i & 1) ? x1 : x0, r = (i & 2) ? r1 : r0;
+            if ((i & 2) && (i & 1)) x = x1 - 1.2;  // swept back at the tip
+            V3 v = radial * r + side * ((i & 4) ? h : -h);
+            p[i] = {x * k, v.y * k, v.z * k};
+        }
+        int base = nv + 1;
+        s << "usemtl RPG_Dark\n";
+        for (auto& v : p) s << "v " << v.x << " " << v.y << " " << v.z << "\n";
+        nv += 8;
+        static const int quads[6][4] = {{0, 1, 3, 2}, {4, 6, 7, 5}, {0, 4, 5, 1}, {2, 3, 7, 6}, {0, 2, 6, 4}, {1, 5, 7, 3}};
+        V3 centre{};
+        for (auto& v : p) centre = centre + v * 0.125;
+        for (auto& q : quads) {
+            int o[4] = {q[0], q[1], q[2], q[3]};
+            V3 mid = (p[o[0]] + p[o[1]] + p[o[2]] + p[o[3]]) * 0.25;
+            V3 n = Cross(p[o[1]] - p[o[0]], p[o[2]] - p[o[0]]);
+            if (Dot(n, mid - centre) > 0) std::swap(o[1], o[3]);  // must point inward (Unreal's front)
+            s << "f " << base + o[0] << "/1 " << base + o[1] << "/1 " << base + o[2] << "/1\n";
+            s << "f " << base + o[0] << "/1 " << base + o[2] << "/1 " << base + o[3] << "/1\n";
+        }
+    }
+    return s.str();
+}
+
+static bool BuildRpg() {
+    if (s_meshRpg) return true;
+    Object lit = LoadObject("/InterchangeAssets/gltf/M_Default.M_Default");
+    if (!lit) { Warn("the engine's glTF material is missing - the RPG warhead can't be built"); return false; }
+    const float colours[2][4] = {{0.11f, 0.13f, 0.07f, 1}, {0.035f, 0.035f, 0.03f, 1}};  // olive drab, dark steel
+    const float metal[2] = {0.0f, 0.55f}, rough[2] = {0.62f, 0.45f};
+    for (int i = 0; i < 2; i++) {
+        s_matRpg[i] = API->CreateMaterialInstance(lit.ptr);
+        if (!s_matRpg[i]) return false;
+        API->KeepAlive(s_matRpg[i]);
+        API->SetMaterialVector(s_matRpg[i], "BaseColorFactor", colours[i]);
+        API->SetMaterialScalar(s_matRpg[i], "MetallicFactor", metal[i]);
+        API->SetMaterialScalar(s_matRpg[i], "RoughnessFactor", rough[i]);
+    }
+    double k = Clamp(s_cfgWarheadSize.Value(), 0.5, 2.0);
+    std::string text = RpgObj(k);
+    static const char* names[2] = {"RPG_Body", "RPG_Dark"};
+    GML_MeshImport o{};
+    o.size = sizeof o;
+    o.axis = GML_AXIS_UNREAL;
+    o.flipWinding = -1;
+    o.materialCount = 2;
+    o.materialNames = names;
+    o.materials = s_matRpg;
+    s_meshRpg = API->ImportDynamicMeshFromMemory(text.data(), text.size(), "fpv_rpg", &o);
+    if (!s_meshRpg) { Warn("could not build the RPG warhead"); return false; }
+    API->KeepAlive(s_meshRpg);
+    s_rpgRadius = 3.0 * k;
+    s_rpgPos = {4.5, 0, s_bottom - s_rpgRadius - 0.2};
+    Log("RPG warhead built: {:.0f} cm long, {:.0f} mm across, under the drone at z {:.1f}", 30.5 * k, 60 * k, s_rpgPos.z);
+    return true;
+}
+static double PayloadBottom() { return RpgWarhead() && s_meshRpg ? s_rpgPos.z - s_rpgRadius : s_payloadBottom; }
+static bool HavePayloadMesh() { return RpgWarhead() ? s_meshRpg != nullptr : s_meshBomb != nullptr; }
+// The payload's meshes on an actor, under `parent` (the drone's frame).
+static Object AddPayloadLook(Object a, Object parent, Object* release = nullptr) {
+    if (RpgWarhead() && s_meshRpg) return AddMesh(a, s_meshRpg, parent, s_rpgPos, {}, s_matRpg, 2);
+    if (!s_meshBomb) return {};
+    Object r = AddMesh(a, s_meshRelease, parent);
+    if (release) *release = r;
+    return AddMesh(a, s_meshBomb, parent, s_bombPos);
+}
+
 static bool BuildAssets() {
     if (s_assetsTried) return s_assetsOk;
     s_assetsTried = true;
@@ -458,6 +604,7 @@ static bool BuildAssets() {
     }
     std::string screen = ScreenObj(s_cfgScreenDist.Value(), s_cfgScreenFov.Value());
     std::string shroud = ShroudObj(s_cfgScreenDist.Value());
+    if (RpgWarhead()) BuildRpg();
     s_meshScreen = ImportMesh("fpv_screen", GML_AXIS_UNREAL, &screen);
     s_meshShroud = ImportMesh("fpv_shroud", GML_AXIS_UNREAL, &shroud);
     s_assetsOk = s_meshGogMount && s_meshGogFold && s_meshBody && s_meshCamera && s_meshProps[0] && s_meshProps[1] &&
@@ -615,7 +762,7 @@ static void OnSetItem(uint8_t* gearItem) {
 static void BuildDrone(Object a, bool item);
 static void DestroyDrone();
 struct Drone;
-static void BuildLook(Drone& d, Object a, bool item);
+static void BuildLook(Drone& d, Object a, bool item, bool payloadLater = false);
 static Object AddSound(Object actor, Object parent);
 template <class T> static void Call1(Object o, const char* fn, const char* p, T v);
 template <class A, class B> static void Call2(Object o, const char* fn, const char* p, A a, const char* q, B b);
@@ -868,59 +1015,104 @@ static bool IsXInputPad(const JOYCAPSW& caps, const std::wstring& name, const st
            n.find(L"xinput") != std::wstring::npos || n.rfind(L"controller (", 0) == 0;
 }
 
-// An FPV radio in USB joystick mode is a plain HID joystick, which Unreal doesn't read: winmm does.
-static bool ReadRadio(Sticks& s) {
-    static int dev = -1;
-    static JOYCAPSW caps{};
-    static ULONGLONG nextScan = 0;
-    JOYINFOEX info{};
-    info.dwSize = sizeof info;
-    info.dwFlags = JOY_RETURNALL;
-    if (dev >= 0 && joyGetPosEx(dev, &info) != JOYERR_NOERROR) { Log("radio disconnected"); dev = -1; }
-    if (dev < 0) {
-        if (GetTickCount64() < nextScan) return false;
-        nextScan = GetTickCount64() + 2000;
-        static std::vector<std::wstring> skipped;  // logged once each
-        UINT n = joyGetNumDevs();
-        for (UINT i = 0; i < n && dev < 0; i++) {
-            JOYCAPSW c{};
-            if (joyGetDevCapsW(i, &c, sizeof c) != JOYERR_NOERROR || joyGetPosEx(i, &info) != JOYERR_NOERROR) continue;
-            std::wstring oemKey;
-            std::wstring name = JoystickName(i, c, oemKey);
-            if (IsXInputPad(c, name, oemKey)) {  // gamepads go through XInput
-                if (std::find(skipped.begin(), skipped.end(), name) == skipped.end()) {
-                    skipped.push_back(name);
-                    Log("joystick '{}' ({}) is a gamepad - read through XInput", Utf8(name), Utf8(oemKey));
-                }
-                continue;
+// Plain HID joysticks, which Unreal doesn't read: winmm does. Two kinds come through it: FPV radios in USB
+// joystick mode, and every gamepad that isn't an Xbox one (PlayStation, Switch Pro, 8BitDo, Logitech, generic
+// USB pads). Before 0.8.0 all of them were read as a radio, which put a gamepad's right stick on throttle and yaw.
+static bool HasAny(const std::wstring& lower, std::initializer_list<const wchar_t*> words) {
+    for (const wchar_t* w : words)
+        if (lower.find(w) != std::wstring::npos) return true;
+    return false;
+}
+static bool IsPadDevice(const JOYCAPSW& caps, const std::wstring& name) {
+    std::wstring n = name;
+    for (auto& c : n) c = (wchar_t)towlower(c);
+    if (HasAny(n, {L"radio", L"radiomaster", L"tx16", L"tx12", L"boxer", L"zorro", L"pocket", L"taranis", L"frsky", L"jumper", L"edgetx",
+                   L"opentx", L"betafpv", L"flysky", L"tbs", L"tango", L"mambo", L"fpv", L"simulator"}))
+        return false;
+    switch (caps.wMid) {
+    case 0x054C:  // Sony
+    case 0x057E:  // Nintendo
+    case 0x2DC8:  // 8BitDo
+    case 0x0F0D:  // Hori
+    case 0x0E6F:  // PDP
+    case 0x1532:  // Razer
+    case 0x0738:  // Mad Catz
+    case 0x20D6:  // PowerA
+        return true;
+    }
+    return HasAny(n, {L"controller", L"gamepad", L"game pad", L"joypad", L"dualshock", L"dualsense", L"rumble", L"dual action", L"pad"});
+}
+
+struct Winmm { int id = -1; JOYCAPSW caps{}; JOYINFOEX info{}; };
+static int s_radioId = -1, s_padId = -1;  // the winmm devices taken, so the two readers never share one
+
+// The first winmm device of the kind wanted (a gamepad, or a radio), not an XInput pad and not taken by the other reader.
+static bool OpenWinmm(Winmm& d, bool pad, ULONGLONG& nextScan, int other) {
+    d.info.dwSize = sizeof d.info;
+    d.info.dwFlags = JOY_RETURNALL;
+    const char* kind = pad ? "gamepad" : "radio";
+    if (d.id >= 0 && joyGetPosEx(d.id, &d.info) != JOYERR_NOERROR) { Log("{} disconnected", kind); d.id = -1; }
+    if (d.id >= 0) return true;
+    if (GetTickCount64() < nextScan) return false;
+    nextScan = GetTickCount64() + 2000;
+    static std::vector<std::wstring> skipped;  // logged once each
+    bool forcePad = s_cfgDevice.Value() == "Pad", forceRadio = s_cfgDevice.Value() == "Radio";
+    UINT n = joyGetNumDevs();
+    for (UINT i = 0; i < n; i++) {
+        if ((int)i == other) continue;
+        JOYCAPSW c{};
+        if (joyGetDevCapsW(i, &c, sizeof c) != JOYERR_NOERROR || joyGetPosEx(i, &d.info) != JOYERR_NOERROR) continue;
+        std::wstring oemKey;
+        std::wstring name = JoystickName(i, c, oemKey);
+        if (IsXInputPad(c, name, oemKey)) {  // Xbox pads go through XInput
+            if (std::find(skipped.begin(), skipped.end(), name) == skipped.end()) {
+                skipped.push_back(name);
+                Log("joystick '{}' ({}) is an Xbox gamepad - read through XInput", Utf8(name), Utf8(oemKey));
             }
-            dev = (int)i;
-            caps = c;
+            continue;
+        }
+        bool isPad = forcePad || (!forceRadio && IsPadDevice(c, name));
+        if (isPad != pad) continue;
+        d.id = (int)i;
+        d.caps = c;
+        if (pad)
+            Log("gamepad '{}' ({}, {:04x}:{:04x}) connected, {} axes, {} buttons - sticks on axes {} (see [Pad])", Utf8(name), Utf8(oemKey),
+                c.wMid, c.wPid, c.wNumAxes, c.wNumButtons, s_cfgPadAxes.Value());
+        else
             Log("radio '{}' ({}) connected, {} axes, {} buttons - axes {} are roll, pitch, throttle, yaw; arm {} (see [Radio])", Utf8(name),
                 Utf8(oemKey), c.wNumAxes, c.wNumButtons, s_cfgRadioAxes.Value(), s_cfgRadioArm.Value());
-        }
-        if (dev < 0) return false;
+        return true;
     }
-    auto axis = [&](char a) -> double {
-        DWORD v = 0, lo = 0, hi = 65535;
-        switch (a) {
-        case 'X': v = info.dwXpos; lo = caps.wXmin; hi = caps.wXmax; break;
-        case 'Y': v = info.dwYpos; lo = caps.wYmin; hi = caps.wYmax; break;
-        case 'Z': v = info.dwZpos; lo = caps.wZmin; hi = caps.wZmax; break;
-        case 'R': v = info.dwRpos; lo = caps.wRmin; hi = caps.wRmax; break;
-        case 'U': v = info.dwUpos; lo = caps.wUmin; hi = caps.wUmax; break;
-        case 'V': v = info.dwVpos; lo = caps.wVmin; hi = caps.wVmax; break;
-        default: return 0;
-        }
-        return hi > lo ? Clamp(2.0 * (double(v) - lo) / double(hi - lo) - 1, -1, 1) : 0;
-    };
+    return false;
+}
+
+// An axis -1..1 by its letter, reversed if `inv` names it.
+static double JoyAxis(const Winmm& d, char a, const std::string& inv = "") {
+    a = (char)toupper(a);
+    const JOYINFOEX& info = d.info;
+    const JOYCAPSW& caps = d.caps;
+    DWORD v = 0, lo = 0, hi = 65535;
+    switch (a) {
+    case 'X': v = info.dwXpos; lo = caps.wXmin; hi = caps.wXmax; break;
+    case 'Y': v = info.dwYpos; lo = caps.wYmin; hi = caps.wYmax; break;
+    case 'Z': v = info.dwZpos; lo = caps.wZmin; hi = caps.wZmax; break;
+    case 'R': v = info.dwRpos; lo = caps.wRmin; hi = caps.wRmax; break;
+    case 'U': v = info.dwUpos; lo = caps.wUmin; hi = caps.wUmax; break;
+    case 'V': v = info.dwVpos; lo = caps.wVmin; hi = caps.wVmax; break;
+    default: return 0;
+    }
+    double r = hi > lo ? Clamp(2.0 * (double(v) - lo) / double(hi - lo) - 1, -1, 1) : 0;
+    return inv.find(a) != std::string::npos || inv.find((char)tolower(a)) != std::string::npos ? -r : r;
+}
+
+static bool ReadRadio(Sticks& s) {
+    static Winmm d;
+    static ULONGLONG nextScan = 0;
+    if (!OpenWinmm(d, false, nextScan, s_padId)) { s_radioId = -1; return false; }
+    s_radioId = d.id;
     std::string map = s_cfgRadioAxes.Value(), inv = s_cfgRadioInvert.Value();
     while (map.size() < 4) map += ' ';
-    auto get = [&](int i) {
-        char a = (char)toupper(map[i]);
-        double v = axis(a);
-        return inv.find(a) != std::string::npos || inv.find((char)tolower(a)) != std::string::npos ? -v : v;
-    };
+    auto get = [&](int i) { return JoyAxis(d, map[i], inv); };
     s.roll = DeadZone(get(0), 0.01);
     s.pitch = DeadZone(get(1), 0.01);
     s.throttle = Clamp((get(2) + 1) / 2, 0, 1);  // 0 at the bottom
@@ -928,12 +1120,121 @@ static bool ReadRadio(Sticks& s) {
     // Arm switch: an axis letter (on above the middle) or B<n> for a button.
     std::string arm = s_cfgRadioArm.Value();
     s_armSwitch = -1;
-    if (arm.size() == 1) s_armSwitch = axis((char)toupper(arm[0])) > 0 ? 1 : 0;
+    if (arm.size() == 1) s_armSwitch = JoyAxis(d, arm[0]) > 0 ? 1 : 0;
     else if (arm.size() > 1 && (arm[0] == 'B' || arm[0] == 'b')) {
         int n = atoi(arm.c_str() + 1);
-        if (n >= 1 && n <= 32) s_armSwitch = (info.dwButtons >> (n - 1)) & 1;
+        if (n >= 1 && n <= 32) s_armSwitch = (d.info.dwButtons >> (n - 1)) & 1;
     }
     s_inputName = "radio";
+    return true;
+}
+
+// Any other gamepad, as an Xbox one (ReadGamepad): mode 2, the same dead zone and throttle. Buttons by place, as
+// PlayStation and DirectInput pads number them: 1 left face (Square / X), 2 bottom (Cross / A), 3 right (Circle / B),
+// 4 top (Triangle / Y), 5 / 6 the shoulders, 7 / 8 the triggers, 10 Options / Start.
+static bool ReadPad(Sticks& s, Buttons& b) {
+    static Winmm d;
+    static ULONGLONG nextScan = 0;
+    if (!OpenWinmm(d, true, nextScan, s_radioId)) { s_padId = -1; return false; }
+    s_padId = d.id;
+    std::string map = s_cfgPadAxes.Value(), inv = s_cfgPadInvert.Value(), trig = s_cfgPadTriggers.Value();
+    while (map.size() < 4) map += ' ';
+    double lx = JoyAxis(d, map[0], inv), ly = JoyAxis(d, map[1], inv), rx = JoyAxis(d, map[2], inv), ry = JoyAxis(d, map[3], inv);
+    if (s_cfgGamepadMode.Value() == 1) std::swap(ly, ry);
+    double dz = Clamp(s_cfgDeadzone.Value(), 0, 0.5);
+    if (s_cfgPadThrottle.Value() == "Full") {
+        s.throttle = Clamp((ly + 1) / 2, 0, 1);
+        if (s.throttle < 0.02) s.throttle = 0;
+    } else s.throttle = Clamp(DeadZone(ly, dz), 0, 1);
+    s.yaw = DeadZone(lx, dz);
+    s.pitch = DeadZone(ry, dz);
+    s.roll = DeadZone(rx, dz);
+    DWORD w = d.info.dwButtons;
+    auto btn = [&](int n) { return ((w >> (n - 1)) & 1) != 0; };
+    // Triggers: analog axes rest at -1 (fully out), else the trigger buttons.
+    double zoom = 0;
+    for (char a : trig)
+        if (a != ' ' && d.caps.wNumAxes > 4) zoom = std::max(zoom, Clamp((JoyAxis(d, a) + 1) / 2, 0, 1));
+    if (zoom < 0.02) zoom = 0;
+    if (btn(7) || btn(8)) zoom = std::max(zoom, 1.0);
+    s.zoom = zoom;
+    b.arm = btn(2);
+    b.flip = btn(3);
+    b.mode = btn(4);
+    b.tiltDown = btn(5);
+    b.tiltUp = btn(6);
+    b.recall = btn(10);
+    s_inputName = "gamepad (winmm)";
+    return true;
+}
+
+// ---- keyboard and mouse
+//
+// For players without a gamepad or radio. Mode 2 on the keys, read only while the game's window is in front:
+// W / S move the throttle and leave it there (a key can't hover half-pressed), Space is full throttle while held,
+// C cuts it; A / D yaw; the arrows pitch and roll; the mouse is the right stick too. The game's own keys (its
+// flat-screen test bindings: the mouse buttons, Left Shift, X, M, V) are left alone. WASD only walks the game's
+// test character, not the VR one.
+static bool DroneFlying();
+static bool GameInFront() {
+    HWND w = GetForegroundWindow();
+    DWORD pid = 0;
+    if (w) GetWindowThreadProcessId(w, &pid);
+    return pid == GetCurrentProcessId();
+}
+static bool Key(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+
+static bool ReadKeyboard(Sticks& s, Buttons& b, bool fly, double dt) {
+    static double throttle = 0, yaw = 0, pitch = 0, roll = 0, mx = 0, my = 0;
+    static bool captured = false;
+    static POINT centre{};
+    if (!s_cfgKeyboard.Value() || !GameInFront()) { captured = false; return false; }
+    // Buttons work alongside any device.
+    b.recall |= Key('R');
+    b.tiltUp |= Key(VK_PRIOR);
+    b.tiltDown |= Key(VK_NEXT);
+    if (!Kamikaze()) { b.mode |= Key('G'); b.arm |= Key('T'); b.flip |= Key('F'); }
+    if (!fly) { captured = false; return false; }
+    double rate = Clamp(s_cfgThrottleRate.Value(), 0.05, 5);
+    if (Key('W')) throttle += rate * dt;
+    if (Key('S')) throttle -= rate * dt;
+    if (Key('C')) throttle = 0;
+    throttle = Clamp(throttle, 0, 1);
+    double k = Clamp(s_cfgKeyRate.Value(), 0.05, 1);
+    auto axis = [&](double& v, int neg, int pos) {
+        double target = (Key(pos) ? k : 0) - (Key(neg) ? k : 0);
+        v = Smooth(v, target, 0.08, dt);  // eased in, as a thumb would
+        if (std::fabs(v) < 0.005) v = 0;
+    };
+    axis(yaw, 'A', 'D');
+    axis(pitch, VK_DOWN, VK_UP);
+    axis(roll, VK_LEFT, VK_RIGHT);
+    // The mouse: held in the window's middle while a drone flies with the goggles down, its movement is the stick.
+    double mroll = 0, mpitch = 0;
+    if (s_cfgMouse.Value() && DroneFlying() && dt > 0) {
+        HWND w = GetForegroundWindow();
+        RECT rc{};
+        GetClientRect(w, &rc);
+        POINT c{(rc.right - rc.left) / 2, (rc.bottom - rc.top) / 2};
+        ClientToScreen(w, &c);
+        POINT p{};
+        GetCursorPos(&p);
+        if (captured && c.x == centre.x && c.y == centre.y) {
+            double full = 1500.0 / Clamp(s_cfgMouseSens.Value(), 0.1, 10);  // pixels a second for full stick
+            mx = Smooth(mx, Clamp((p.x - c.x) / dt / full, -1, 1), 0.04, dt);
+            my = Smooth(my, Clamp(-(p.y - c.y) / dt / full, -1, 1), 0.04, dt);  // pushed away is stick forward
+        } else mx = my = 0;
+        centre = c;
+        captured = true;
+        SetCursorPos(c.x, c.y);
+        mroll = mx, mpitch = my;
+    } else captured = false, mx = my = 0;
+    s.throttle = Key(VK_SPACE) ? 1.0 : throttle;
+    s.yaw = yaw;
+    s.pitch = Clamp(pitch + mpitch, -1, 1);
+    s.roll = Clamp(roll + mroll, -1, 1);
+    s.zoom = Key('Z') ? 1.0 : 0.0;
+    s_inputName = "keyboard";
     return true;
 }
 
@@ -971,16 +1272,32 @@ static void ReadInput() {
     bool ok = false;
     s_armSwitch = -1;
     if (s_devInput) { s = s_devSticks; s_buttons = s_devButtons; s_inputName = "dev"; ok = true; }
-    if (!ok && dev != "Gamepad") ok = ReadRadio(s);
-    Buttons pad;
-    Sticks padSticks;
-    if (ReadGamepad(padSticks, pad) && dev != "Radio") {
-        if (!ok) { s = padSticks; s_inputName = "gamepad"; ok = true; }
-        if (!s_devInput) s.zoom = padSticks.zoom;
-        s_buttons.arm |= pad.arm; s_buttons.mode |= pad.mode; s_buttons.flip |= pad.flip;  // a gamepad's buttons work with a radio too
+    static ULONGLONG lastMs = GetTickCount64();
+    ULONGLONG nowMs = GetTickCount64();
+    double dt = Clamp((nowMs - lastMs) / 1000.0, 0, 0.1);
+    lastMs = nowMs;
+    if (!ok && (dev == "Auto" || dev == "Radio")) ok = ReadRadio(s);
+    auto addButtons = [](const Buttons& pad) {  // a gamepad's buttons work with a radio too
+        s_buttons.arm |= pad.arm; s_buttons.mode |= pad.mode; s_buttons.flip |= pad.flip;
         s_buttons.tiltUp |= pad.tiltUp; s_buttons.tiltDown |= pad.tiltDown; s_buttons.recall |= pad.recall;
+    };
+    for (int kind = 0; kind < 2; kind++) {  // an Xbox gamepad (XInput), then any other (winmm)
+        if (dev == "Radio" || dev == "Keyboard" || (dev == "Gamepad" && kind == 1) || (dev == "Pad" && kind == 0)) continue;
+        Buttons pad;
+        Sticks padSticks;
+        if (!(kind == 0 ? ReadGamepad(padSticks, pad) : ReadPad(padSticks, pad))) continue;
+        if (!ok) { s = padSticks; s_inputName = kind == 0 ? "gamepad" : "gamepad (winmm)"; ok = true; }
+        if (!s_devInput) s.zoom = std::max(s.zoom, padSticks.zoom);
+        addButtons(pad);
     }
     if (!ok && s_cfgVRSticks.Value()) ok = ReadVRSticks(s);
+    {  // the keyboard: its buttons always, its keys (and the mouse) as the sticks when nothing else flies
+        Buttons kb;
+        Sticks kbSticks;
+        bool fly = !ok && (dev == "Auto" || dev == "Keyboard");
+        if (ReadKeyboard(kbSticks, kb, fly, dt) && fly) { s = kbSticks; ok = true; }
+        addButtons(kb);
+    }
     s.any = ok;
     if (!ok) s_inputName = "none";
     if (!s_devInput) {  // the stick curve: |x|^sensitivity, so above 1 is softer round the middle
@@ -1057,10 +1374,11 @@ struct Drone {
 static Drone s_drone;
 
 static bool DroneValid() { return s_drone.actor && API->IsValid(s_drone.actor); }
+static bool DroneFlying() { return DroneValid() && GogglesValid() && s_gog.lever && LeverUp(s_gog.lever) < 0.05; }  // goggles down on a drone
 
 // What it bumps into the world with: a box around the frame and the propeller tips, cm, turned with it
 // (down to the bomb while it carries the payload).
-static V3 Box() { return {12.5, 16.5, std::max(2.0, -(s_drone.payload ? s_payloadBottom : s_bottom))}; }
+static V3 Box() { return {12.5, 16.5, std::max(2.0, -(s_drone.payload ? PayloadBottom() : s_bottom))}; }
 static V3 ToUE(quad::V3 v) { return {v.x * 100, v.y * 100, v.z * 100}; }
 static quad::V3 ToM(V3 v) { return {v.x / 100, v.y / 100, v.z / 100}; }
 static Rot AttRot(const quad::Q& q) { return ToRot({q.x, q.y, q.z, q.w}); }
@@ -1103,7 +1421,7 @@ static std::vector<Drone> s_parked;         // drones built on the vest or set d
 // +Z up, its back at Y -0.3): belly against the vest, nose up.
 static const Quat kMount{-0.5, -0.5, -0.5, 0.5};  // the drone's X (nose) along +Z, its top along +Y
 static V3 MountLoc() {
-    double belly = -(s_cfgPayload.Value() ? s_payloadBottom : s_bottom);  // down to the bomb
+    double belly = -(s_cfgPayload.Value() ? PayloadBottom() : s_bottom);  // down to the payload
     return {0.3, belly + 0.2, 0.4};
 }
 
@@ -1230,10 +1548,7 @@ static void AddLook(Object a, Object at) {
     AddMesh(a, s_meshBody, at);
     AddMesh(a, s_meshCamera, AddComp(a, "SceneComponent", at, s_camPos, Rot{s_cfgUptilt.Value(), 0, 0}));
     for (int i = 0; i < 4; i++) AddMesh(a, s_meshProps[i], AddComp(a, "SceneComponent", at, s_propPos[i]));
-    if (s_cfgPayload.Value() && s_meshBomb) {
-        AddMesh(a, s_meshRelease, at);
-        AddMesh(a, s_meshBomb, at, s_bombPos);
-    }
+    if (s_cfgPayload.Value()) AddPayloadLook(a, at);
 }
 
 // The kit station's pouch for ours (the one you take and put on the vest) shows the drone where it will
@@ -1797,6 +2112,7 @@ static void TrackDrones(double dt) {
         Object pawn(API->GetOuter(gm.ptr));
         if (!pawn || pawn.ptr == me.ptr || !pawn.IsA("Pawn")) continue;
         Object nvg = gm.GetObj("NVG");  // their goggles, on their helmet
+        if (nvg && nvg.ptr == s_gog.actor) continue;  // never ours (see PlayerPawn)
         if (nvg && Alive(nvg.ptr) && !s_remoteGog.count(nvg.ptr) && WearsGoggles(gm)) Dress(nvg, pawn, false);
         auto* arr = (GML_TArray*)gm.PropPtr("Pouches");
         for (int i = 0; arr && i < arr->Num; i++) {
@@ -1928,7 +2244,7 @@ static void SpawnDroneBare() {
     V3 at = eye + fwd * 120;
     Hit g = Sweep(at + V3{0, 0, 30}, at - V3{0, 0, 400}, {}, {}, {pawn.ptr});
     bool onGround = g.hit;
-    double half = std::max(2.0, -(s_cfgPayload.Value() ? s_payloadBottom : s_bottom));  // on its legs, or on the bomb
+    double half = std::max(2.0, -(s_cfgPayload.Value() ? PayloadBottom() : s_bottom));  // on its legs, or on the payload
     at.z = (onGround ? g.impact.z + half + 0.3 : eye.z) + s_bombPos.z;  // the grenade under it at its bomb
     DestroyDrone();
     // On an M67 as from a pouch (with no pouch): the same item, the same flight.
@@ -1953,7 +2269,7 @@ static void SpawnDroneBare() {
 // keeps the grenade as its root, at the drone's bomb, and the drone hangs on it at its own scale.
 // What the drone looks like, on an actor: its frame, camera, propellers and payload. On an item (the M67 from a
 // drone pouch) the grenade is its root, at the drone's bomb, and the drone hangs on it at its own scale.
-static void BuildLook(Drone& d, Object a, bool item) {
+static void BuildLook(Drone& d, Object a, bool item, bool payloadLater) {
     d.actor = a.ptr;
     d.item = item;
     d.root = AddComp(a, "SceneComponent", item ? a.GetObj("RootComponent") : Object());
@@ -1972,17 +2288,16 @@ static void BuildLook(Drone& d, Object a, bool item) {
         d.propPivots[i] = AddComp(a, "SceneComponent", d.root, s_propPos[i]);
         d.props[i] = AddMesh(a, s_meshProps[i], d.propPivots[i]);
     }
-    // The payload: the release under the body and the bomb in it.
-    d.payload = s_cfgPayload.Value() && s_meshBomb;
-    if (d.payload) {
-        d.release = AddMesh(a, s_meshRelease, d.root);
-        d.bomb = AddMesh(a, s_meshBomb, d.root, s_bombPos);
-    }
+    // The payload: the RPG warhead strapped under it, or the DJI model's release and the bomb in it. Our own drone's
+    // goes on after its camera is set up (payloadLater), which hides what the actor has by then: the warhead's probe
+    // shows at the bottom of the FPV picture, as on a real FPV kamikaze.
+    d.payload = s_cfgPayload.Value() && HavePayloadMesh();
+    if (d.payload && !payloadLater) d.bomb = AddPayloadLook(a, d.root, &d.release);
 }
 
 static void BuildDrone(Object a, bool item) {
     Drone& d = s_drone;
-    BuildLook(d, a, item);
+    BuildLook(d, a, item, true);
     d.sound = AddSound(a, d.root);
     // The FPV camera: fixed to the frame with an up-tilt, the lens 1 cm ahead of the camera's pivot.
     d.capture = AddComp(a, "SceneCaptureComponent2D", d.camPivot, {1.2, 0, 0});
@@ -1994,6 +2309,11 @@ static void BuildDrone(Object a, bool item) {
         d.capture.Set("bAlwaysPersistRenderingState", true);  // exposure and anti-aliasing carry over frames
         d.capture.Set("TextureTarget", RenderTarget());
         Params h(d.capture, "HideActorComponents"); h.SetObj("InActor", a).Set("bIncludeFromChildActors", true).Call();
+    }
+    if (d.payload) {
+        d.bomb = AddPayloadLook(a, d.root, &d.release);
+        if (d.release && d.capture) { Params h(d.capture, "HideComponent"); h.SetObj("InComponent", d.release).Call(); }
+        if (d.bomb && d.capture && !(RpgWarhead() && s_meshRpg)) { Params h(d.capture, "HideComponent"); h.SetObj("InComponent", d.bomb).Call(); }
     }
     // The quad: built from the [Build] parts with the [Physics] settings, its motors where the model's
     // propellers are (spread to the frame its props need).
@@ -2042,7 +2362,7 @@ static void BuildDrone(Object a, bool item) {
     Log("drone spawned {} ({:.0f}, {:.0f}, {:.0f}): {:.0f}x{:.0f}\" props, {:.0f} KV, {}S {:.0f} mAh, {:.0f} g, thrust/weight {:.1f}, {}, {}",
         item ? "on the vest" : "bare", at.x, at.y, at.z, b.propInches, b.pitchInches, b.kv, q.p.cells, q.p.capacity, b.grams,
         q.p.thrustToWeight, Kamikaze() ? "FPV Kamikaze Drone model" : q.fc.angleMode ? "angle" : "acro", AutoArm() ? "live" : "disarmed");
-    if (d.payload) Log("payload on: {} x M67, {:.0f} g all up, goes off above {:.0f} km/h", s_cfgGrenades.Value(), q.p.mass * 1000, s_cfgDetonateSpeed.Value());
+    if (d.payload) Log("payload on: {}, {} x M67 blast, {:.0f} g all up, goes off above {:.0f} km/h", RpgWarhead() ? "RPG warhead" : "bomb", s_cfgGrenades.Value(), q.p.mass * 1000, s_cfgDetonateSpeed.Value());
 }
 
 // ---- flight
@@ -2130,6 +2450,26 @@ static void Collide(Drone& d, quad::V3 from, const std::vector<GUObject*>& ignor
 // ---- the payload going off: the game's own M67 grenades, spawned just off what it hit and set off at once,
 // each a moment after the one before. They belong to the player, so what they kill counts as theirs.
 struct Boom { V3 at; double in; GUObject* owner; };
+
+// The warhead's fireball: the game's own breaching-charge effect (ExplosionsMegaPack), bigger than a grenade's, on
+// top of the grenades' (their damage, sound and light). Shown on the machine that sets it off (the host, and the
+// pilot) - the grenades' own effects reach everyone.
+static void WarheadBlast(V3 at) {
+    if (!RpgWarhead()) return;
+    static GUObject* fx = nullptr;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        fx = LoadObject("/Game/ExplosionsMegaPack/Niagara/Small/NS_Explosion_Small_DoorBreach.NS_Explosion_Small_DoorBreach").ptr;
+        if (fx) API->KeepAlive(fx);
+        else Warn("the breaching charge's explosion effect is missing - the warhead goes off with the grenades' only");
+    }
+    if (!fx) return;
+    Params p(Lib("NiagaraFunctionLibrary"), "SpawnSystemAtLocation");
+    p.SetObj("WorldContextObject", Object(API->WorldContext())).SetObj("SystemTemplate", Object(fx)).Set("Location", at)
+        .Set("Rotation", Rot{}).Set("Scale", V3{1.6, 1.6, 1.6}).Set("bAutoDestroy", true).Set("bAutoActivate", true)
+        .Set("bPreCullCheck", false).Call();
+}
 static std::vector<Boom> s_booms;
 
 static void Grenade(V3 at, Object owner) {
@@ -2182,12 +2522,14 @@ static void Detonate(Drone& d) {
         if (d.root) { Params h(d.root, "SetVisibility"); h.Set("bNewVisibility", false).Set("bPropagateToChildren", true).Call(); }
         if (d.sound) { Params v(d.sound, "SetVolumeMultiplier"); v.Set("VolumeMultiplier", 0.0f).Call(); }
         SendToHost(MsgBoom, at, {0, 0, (double)n});
+        WarheadBlast(at);
         Log("payload detonated: {} grenade(s) at ({:.0f}, {:.0f}, {:.0f}), set off by the host", n, at.x, at.y, at.z);
         GUObject* rt = s_drone.rt;  // the host's grenade goes by itself; the drone is forgotten
         s_drone = Drone{};
         s_drone.rt = rt;
         return;
     }
+    WarheadBlast(at);
     bool own = Payload(d, at, n, PlayerPawn());
     Log("payload detonated: {} grenade(s) at ({:.0f}, {:.0f}, {:.0f}){}", n, at.x, at.y, at.z, own ? ", the first the drone's own" : "");
     if (own) {  // the grenade goes by itself (its DestroyDelay); the drone is forgotten
@@ -2740,7 +3082,9 @@ static void DrawOsd(GUObject* rt, bool signal) {
             o.Dji(Clock(d.sinceSpawn, true), 0.81, 0.9);
             if (d.videoLost) o.Dji("Weak signal", 0.43, 0.6, 1.1);
             if (d.payload)  // the payload, and whether its fuse is live yet
-                o.Dji(std::format("{} x M67  {}", std::clamp(s_cfgGrenades.Value(), 0, 8), d.fuseArmed ? "ARMED" : "SAFE"), 0.43, 0.95, 0.9);
+                o.Dji(RpgWarhead() ? std::format("PG-7 HEAT  {}", d.fuseArmed ? "ARMED" : "SAFE")
+                                 : std::format("{} x M67  {}", std::clamp(s_cfgGrenades.Value(), 0, 8), d.fuseArmed ? "ARMED" : "SAFE"),
+                      0.43, 0.95, 0.9);
         }
         o.DjiIcon(kIconCard, 0.865, 0.21);
         o.Dji("150min", 0.89, 0.215, 0.9);
@@ -2929,6 +3273,7 @@ static void OnClientMessage(Object pc, int kind, V3 at, Rot rot) {
         m.Set("NewLocation", at).Set("NewRotation", rot).Set("bSweep", false).Set("bTeleport", true).Call();
     } else if (kind == MsgBoom) {
         int n = std::clamp((int)std::lround(rot.roll), 0, 8);
+        WarheadBlast(at);
         bool own = Payload(*d, at, n, pilot);
         Log("{}'s drone: payload detonated, {} grenade(s) at ({:.0f}, {:.0f}, {:.0f}){}", pilot.Name(), n, at.x, at.y, at.z,
             own ? ", the first the drone's own" : "");
@@ -3303,6 +3648,10 @@ GML_AWAKE() {
     s_cfgPouch = Config.Bind("Pouch", "Enabled", true,
         "The drone's pouch in the kit station, with the grenade, flashbang and slapcharge pouches: put it anywhere on your vest\n"
         "or belt; the drone hangs there. Take it in your hand, put it back, or let go of it anywhere else to fly it (next launch).");
+    s_cfgWarhead = Config.Bind("Payload", "Warhead", "RPG",
+        "RPG: a PG-7-style shaped-charge warhead strapped under the drone, nose forward, its fuse probe in the FPV picture,\n"
+        "going off with the breaching charge's fireball over the grenades. Bomb: the DJI model's release and bomb (0.7).");
+    s_cfgWarheadSize = Config.Bind("Payload", "WarheadSize", 1.0f, "The RPG warhead's size: 1 is 30 cm long and 60 mm across.");
     s_cfgPayload = Config.Bind("Payload", "Enabled", true, "The DJI model's payload release and bomb under the drone: a kamikaze charge. Heavier, and it goes off on impact.");
     s_cfgGrenades = Config.Bind("Payload", "Grenades", 2, "Grenade detonations (the game's M67) where it hits.");
     s_cfgDetonateSpeed = Config.Bind("Payload", "DetonateSpeed", 5.0f, "km/h: a hit faster than this sets it off (FPV Kamikaze Drone's warheads: 5).");
@@ -3339,7 +3688,9 @@ GML_AWAKE() {
     s_cfgCaptureHDR = Config.Bind("Camera", "HDR", true,
         "The camera hands over its picture before tone mapping, so the game tone-maps it once like everything else you see\n"
         "(natural colours). false: the camera tone-maps it itself (brighter, more saturated). Next launch.");
-    s_cfgDevice = Config.Bind("Controls", "Device", "Auto", "Auto (a radio if one is plugged in, else a gamepad), Gamepad or Radio.");
+    s_cfgDevice = Config.Bind("Controls", "Device", "Auto",
+        "Auto (a radio if one is plugged in, else an Xbox gamepad, else another gamepad, else the keyboard), Gamepad (Xbox / XInput),\n"
+        "Pad (any other gamepad, see [Pad]), Radio or Keyboard.");
     s_cfgVRSticks = Config.Bind("Controls", "VRSticks", false, "Also fly with the VR controllers' thumbsticks when no gamepad or radio is found (they also move you).");
     s_cfgGamepadMode = Config.Bind("Controls", "GamepadMode", 2, "Stick layout: 2 = throttle and yaw on the left (default), 1 = throttle on the right.");
     s_cfgPadThrottle = Config.Bind("Controls", "GamepadThrottle", "Centre",
@@ -3355,6 +3706,20 @@ GML_AWAKE() {
     s_cfgRadioArm = Config.Bind("Radio", "Arm", "U",
         "With [Drone] Arming = Switch, the arm switch: an axis letter (armed above the middle; channel 5 is U on EdgeTX/OpenTX) or B<n> for\n"
         "button n. Empty: none (a gamepad's A still arms).");
+    s_cfgPadAxes = Config.Bind("Pad", "Axes", "XYZR",
+        "Other gamepads (PlayStation, Switch Pro, 8BitDo, Logitech, generic USB pads, read through winmm): the axes of the left stick's X and Y and\n"
+        "the right stick's X and Y, in that order (letters X Y Z R U V). Most pads: XYZR.");
+    s_cfgPadInvert = Config.Bind("Pad", "Invert", "YR", "Axes to reverse. Pads report up as negative, so YR turns the sticks' Y axes the right way up.");
+    s_cfgPadTriggers = Config.Bind("Pad", "Triggers", "UV", "The analog triggers' axes (zoom). Empty, or a pad without them: buttons 7 and 8 zoom.");
+    s_cfgKeyboard = Config.Bind("Keyboard", "Enabled", true,
+        "Fly with the keyboard (and mouse) when no gamepad or radio is found, while the game window is in front. Mode 2 on the keys:\n"
+        "W / S throttle up / down (it stays where you leave it), Space full throttle, C cuts it; A / D yaw; arrows pitch and roll;\n"
+        "R a fresh drone; Z zoom; Page Up / Page Down camera tilt; G angle mode, T arm, F flip over (Sim).");
+    s_cfgMouse = Config.Bind("Keyboard", "Mouse", true,
+        "Also pitch and roll with the mouse (the right stick), while the goggles are down and a drone flies. The cursor is held in the game window then.");
+    s_cfgMouseSens = Config.Bind("Keyboard", "MouseSensitivity", 1.0f, "Mouse speed for full stick: 2 needs half the movement.");
+    s_cfgKeyRate = Config.Bind("Keyboard", "KeyStick", 0.6f, "How far a pitch, roll or yaw key pushes the stick (1 = all the way).");
+    s_cfgThrottleRate = Config.Bind("Keyboard", "ThrottleRate", 0.6f, "How fast W and S move the throttle, per second (1 = bottom to top in a second).");
 
     ResolveScriptHooks();  // the rest as their classes load (Tick)
     // Flipping the goggles: the game would power night vision; ours show the drone's camera instead.

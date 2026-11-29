@@ -2,8 +2,8 @@
 // resource (FPVDrone.rc).
 #pragma once
 
-#define FPVDRONE_VERSION_NUM 0, 7, 1, 0
-#define FPVDRONE_VERSION "0.7.1"
+#define FPVDRONE_VERSION_NUM 0, 8, 0, 0
+#define FPVDRONE_VERSION "0.8.0"
 
 #define FPVDRONE_MODEL_CREDIT                                                                       \
     "3D models and textures: DJI Mini 4K and DJI Goggles 2 (G24 mount) by 3DMA - 3D Military Assets " \

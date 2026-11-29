@@ -13,10 +13,11 @@ Betaflight OSD.
   or belt: the drone hangs there, belly in. Take it in your hand, put it back on its spot, or let go of
   it anywhere else (set it down or throw it) and it flies. Put on several and you carry several drones;
   the one you took last is the one you fly.
-- **A fresh drone.** Y, Start, or holding the right thumbstick in for half a second (a short press
+- **A fresh drone.** A gamepad's Y or Start, R on the keyboard, or holding the right thumbstick in for half a second (a short press
   still kicks) puts a new drone, with a full battery and payload, in its pouch on the vest.
-- **Fly it.** Use an **Xbox gamepad** or an **FPV radio in USB joystick mode**, mode 2, as in FPV
-  Kamikaze Drone. There is no arming: push the throttle up and it flies.
+- **Fly it.** Use an **Xbox gamepad**, **any other gamepad** (PlayStation, Switch Pro, 8BitDo, generic
+  USB), an **FPV radio in USB joystick mode**, or the **keyboard and mouse**, mode 2, as in FPV Kamikaze
+  Drone. There is no arming: push the throttle up and it flies.
 - **See through it.** The goggles' screen shows the drone's FPV camera with a Betaflight OSD and the
   goggles' own readouts over it, also while you hold the drone.
 
@@ -34,14 +35,24 @@ Studios.
 
 ## Flying
 
-| | Gamepad (mode 2) | FPV radio |
-|---|---|---|
-| Throttle | left stick up from the middle | throttle stick |
-| Yaw | left stick left and right | yaw stick |
-| Pitch, roll | right stick | right stick |
-| Respawn | Y, Start, or hold the right thumbstick | right thumbstick |
-| Zoom | hold a trigger (up to 3×) | a gamepad's triggers |
-| Camera tilt | LB down, RB up, 5° a press | `[Camera] Uptilt` |
+| | Gamepad (mode 2) | FPV radio | Keyboard and mouse |
+|---|---|---|---|
+| Throttle | left stick up from the middle | throttle stick | W up, S down (it stays where you leave it); Space full; C cuts it |
+| Yaw | left stick left and right | yaw stick | A, D |
+| Pitch, roll | right stick | right stick | arrow keys, or the mouse |
+| Respawn | Y / Triangle, Start / Options, or hold the right thumbstick | right thumbstick | R |
+| Zoom | hold a trigger (up to 3×) | a gamepad's triggers | Z |
+| Camera tilt | LB / L1 down, RB / R1 up, 5° a press | `[Camera] Uptilt` | Page Down, Page Up |
+
+- **Other gamepads** (0.8.0): any pad that isn't an Xbox one is read through Windows' joystick API,
+  laid out as an Xbox pad by place: the bottom face button where A is, and so on. Before 0.8.0 such a
+  pad was taken for an FPV radio, which put its right stick on throttle and yaw. If a stick still moves
+  the wrong thing, see `[Pad]`.
+- **Keyboard and mouse** (0.8.0): used when no gamepad or radio is found, while the game's window is in
+  front. A key pushes the stick 60% of the way (`[Keyboard] KeyStick`), eased in. While the goggles are
+  down and the drone flies, the mouse is the right stick too: the cursor is held in the game window's
+  middle and its movement pitches and rolls. The game's own keys (the mouse buttons, Left Shift, X, M,
+  V) are left alone.
 
 It flies exactly as FPV Kamikaze Drone's kamikaze drone does: on the engine's physics, with that game's
 drone body and the same per-frame code, read from its own Blueprints, physics asset and settings (see
@@ -59,13 +70,16 @@ drone body and the same per-frame code, read from its own Blueprints, physics as
   caps its speed: about 76 km/h straight up and 130 km/h flat out at 50° nose-down.
 - **Momentum:** the air barely slows it (damping 0.25/s), so it carries its speed.
 - **Sticks:** the gamepad deadzone is 0.25, with the stick rescaled past it, as in FPV Kamikaze Drone.
-- **The payload:** the DJI model's payload release and bomb hang under the drone, and it is a kamikaze
-  charge. As with FPV Kamikaze Drone's warheads, it changes nothing about how the drone flies. It has
+- **The payload:** an RPG warhead, a PG-7-style shaped-charge round 30 cm long, is strapped under the
+  drone with two cable ties, nose forward. Its fuse probe and nose show at the bottom of the FPV
+  picture, as in real FPV kamikaze footage. (Before 0.8.0 it was the DJI model's release and bomb;
+  `[Payload] Warhead = Bomb` brings that back.) It is a kamikaze charge. As with FPV Kamikaze Drone's warheads, it changes nothing about how the drone flies. It has
   that game's impact fuse: once the drone has been 10 m from you (safe at your feet, so a hop on
   take-off can't set it off), any hit while it is going faster than 5 km/h sets it off. The first blast
-  is the drone's own grenade, the second another M67 beside it, and they are yours, so what they kill
+  is the drone's own grenade, the second another M67 beside it (the game has no RPG, so the grenades do
+  the damage), under the game's breaching-charge fireball. The grenades are yours, so what they kill
   counts as yours. The drone is gone and the goggles show *No Signal*; respawn it for another. The OSD
-  shows *2 x M67 SAFE*, then *ARMED* once the fuse is live. `[Payload] Enabled = false` flies it bare.
+  shows *PG-7 HEAT SAFE*, then *ARMED* once the fuse is live. `[Payload] Enabled = false` flies it bare.
 - **Impacts without a payload:** it bounces, slides and tumbles off things as FPV Kamikaze Drone's does
   (the same body on the same physics), and stays under control.
 - **Battery:** it lasts 120 s, stepping down once a second; then control is lost, as there: the damping
@@ -227,9 +241,20 @@ With `FlightModel = Sim`, `src/quad.h` simulates a real quadcopter at 1 kHz:
      feed.
 7. **Input.**
    - **The right-stick hold** comes from the player character's own input events.
-   - **Gamepads** are read through XInput.
-   - **Radios** are plain HID joysticks, which Unreal doesn't read, so they are read through winmm. Their
-     names come from the registry, and Xbox and XInput pads in that list are skipped.
+   - **Xbox gamepads** are read through XInput.
+   - **Radios and other gamepads** are plain HID joysticks, which Unreal doesn't read, so they are read
+     through winmm. Their names come from the registry, and Xbox and XInput pads in that list are
+     skipped. A device is a gamepad by its maker (Sony, Nintendo, 8BitDo, Hori, PDP, Razer, Mad Catz,
+     PowerA) or a name like "controller" or "gamepad", unless its name says it is a radio (RadioMaster,
+     FrSky, Jumper, EdgeTX, BetaFPV and others). `[Controls] Device = Pad` or `Radio` overrides that.
+   - **The keyboard** is read with `GetAsyncKeyState`, only while the game's window is in front, and the
+     mouse by its cursor, put back in the window's middle each frame while it flies.
+   - **The game's menu** (Y on a Quest's left controller, B on an Index's) possesses a menu character
+     and back again. The plugin's "local player" is the player character throughout (the controller's
+     `PlayerCharacter`), not whichever pawn is possessed. Before 0.8.0, while the menu character was
+     possessed, the plugin took your own character for another player and fitted a second set of
+     goggles on your NVG, without a screen and never hidden when flipped down, so after the menu the
+     goggles showed nothing.
 8. **The link.** Ten times a second, RSSI is worked out from distance plus a loss for each wall that a
    trace from you to the quad passes through. Link quality, latency and bitrate follow from it.
 9. **Blueprint calls.** The gear menu saves, loads and fills its tiles with Blueprint functions that
@@ -297,6 +322,8 @@ Needs Visual Studio 2022 (C++ desktop workload) and Blender. For the offline phy
 | `[Payload] Enabled` | true | the bomb under the drone, set off on impact |
 | `[Payload] Grenades` | 2 | M67 detonations where it hits |
 | `[Payload] DetonateSpeed` | 5 | km/h; a hit faster than this sets it off (FPV Kamikaze Drone's) |
+| `[Payload] Warhead` | RPG | RPG: the PG-7-style warhead under the drone. Bomb: the DJI model's release and bomb (0.7) |
+| `[Payload] WarheadSize` | 1 | the warhead's size: 1 is 30 cm long, 60 mm across |
 | `[Payload] ArmDistance` | 10 | m from you before the fuse is live (0: live at once) |
 | `[Drone] Mode` | Acro | Sim: flight mode at spawn, Acro or Angle |
 | `[Drone] Arming` | Auto | Sim: Auto, live from spawn; Switch, Betaflight arming (A or the arm switch) |
@@ -316,7 +343,7 @@ Needs Visual Studio 2022 (C++ desktop workload) and Blender. For the offline phy
 | `[Camera] OSD` | true | the Betaflight OSD over the picture |
 | `[Camera] OSDBrightness` | 1.4 | OSD white level (above 1 stays white over a bright sky) |
 | `[Camera] HDR` | true | tone-mapped once, by the game |
-| `[Controls] Device` | Auto | Auto (a radio if plugged in, else a gamepad), Gamepad or Radio |
+| `[Controls] Device` | Auto | Auto (a radio if plugged in, else an Xbox gamepad, else another gamepad, else the keyboard), Gamepad, Pad, Radio or Keyboard |
 | `[Controls] VRSticks` | false | also fly with the VR thumbsticks; they move you too |
 | `[Controls] GamepadMode` | 2 | 1 puts the throttle on the right stick |
 | `[Controls] GamepadThrottle` | Centre | Centre: the stick's middle is zero throttle. Full: the bottom is zero |
@@ -325,6 +352,14 @@ Needs Visual Studio 2022 (C++ desktop workload) and Blender. For the offline phy
 | `[Radio] Axes` | XYZR | joystick axes carrying roll, pitch, throttle and yaw (EdgeTX/OpenTX AETR) |
 | `[Radio] Invert` | | axes to reverse, e.g. `Y` |
 | `[Radio] Arm` | U | with `Arming = Switch`, the arm switch: an axis letter (armed above the middle; channel 5 is U) or `B<n>` for button n |
+| `[Pad] Axes` | XYZR | other gamepads: the axes of the left stick's X and Y, then the right stick's |
+| `[Pad] Invert` | YR | axes to reverse (pads report up as negative) |
+| `[Pad] Triggers` | UV | the analog triggers' axes (zoom); without them buttons 7 and 8 zoom |
+| `[Keyboard] Enabled` | true | fly with the keyboard when no gamepad or radio is found |
+| `[Keyboard] Mouse` | true | also pitch and roll with the mouse while the goggles are down |
+| `[Keyboard] MouseSensitivity` | 1 | 2 needs half the movement for full stick |
+| `[Keyboard] KeyStick` | 0.6 | how far a pitch, roll or yaw key pushes the stick |
+| `[Keyboard] ThrottleRate` | 0.6 | how fast W and S move the throttle, per second |
 
 The log names a radio when it connects. If a stick moves the wrong thing, change `[Radio] Axes`; the
 letters are X, Y, Z, R, U and V.
@@ -438,9 +473,10 @@ The single-player test (`tests/FPVDroneDev`) gives the same results as 0.6.0.
   vest as the grenade pouch marked `FPVDrone`, but how the kit station sends a client's pouches to the host
   wasn't exercised). Tested: a kit saved with drone pouches, loaded by a client.
 - The motor sound is synthesised; the game has no drone sound to borrow.
-- The model is a DJI Mini 4K carrying its own bomb; there is no FPV frame model. Its body for the
-  physics is FPV Kamikaze Drone's, which is a little different in shape. The charge is the game's M67
-  grenades, not FPV Kamikaze Drone's warheads.
+- The model is a DJI Mini 4K carrying an RPG warhead; there is no FPV frame model. Its body for the
+  physics is FPV Kamikaze Drone's, which is a little different in shape. The warhead's blast is the
+  game's M67 grenades under the breaching-charge fireball: the game has no RPG or shaped charge. The
+  fireball shows on the pilot's and the host's machines; the grenades' own effects show for everyone.
 - The turn rate depends on the frame rate, as in FPV Kamikaze Drone: in a headset at 90 fps it is that
   game's rate at 90 fps, so if you fly FPV Kamikaze Drone at another frame rate it turns a little
   differently.
@@ -452,6 +488,15 @@ The single-player test (`tests/FPVDroneDev`) gives the same results as 0.6.0.
   script, not by hand on the kit builder.
 - While you fly, the VR controllers still move you (VRSticks off) and hands raised in front of your face
   show through the goggles' black.
+
+## 0.8.0
+
+- **The goggles work after the game's menu.** Opening the menu (Y) and going back left the goggles
+  showing nothing: a second set of goggles had been fitted over yours (see *Input* under *How it
+  works*). Tested in game: the menu and back keeps the goggles' parts at 4 (0.7.1 went to 6).
+- **Keyboard and mouse, and any gamepad.** See *Flying*. Tested in game: W climbed the drone 24 m.
+- **An RPG warhead** in place of the DJI bomb, its nose in the FPV picture. Tested in game: it arms
+  10 m out and goes off on impact (81 km/h).
 
 ## Shading fix (0.7.1)
 
